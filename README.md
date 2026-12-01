@@ -2,8 +2,7 @@
 
 An automated purchasing & order-tracking web dashboard built to streamline procurement workflows for the **Purchasing Team**. It connects to the live **China Order Master** workbook (`Main Sheet`) via Microsoft Graph API, supports single and bulk CSV/Excel PO imports, auto-refreshes whenever new data entries occur, and includes an **email alert & manager approval verification step** so entries are only treated as verified once approved.
 
-<img width="959" height="532" alt="01_China_master" src="https://github.com/user-attachments/assets/387e7b5e-f8d9-4808-a3db-d06b454f539f" />
-<img width="959" height="530" alt="02_China_master" src="https://github.com/user-attachments/assets/209118f8-28cc-498c-b31b-7ea1872eb771" />
+<img width="959" height="503" alt="China_Master" src="https://github.com/user-attachments/assets/c39ab29e-e264-482a-8643-5f547bb75b0a" />
 
 
 ## Overview & Purpose
