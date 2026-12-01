@@ -12,12 +12,15 @@ export async function GET() {
     const byFactory: Record<string, { qty: number; value: number; orders: number }> = {};
     const byOrderType: Record<string, { qty: number; value: number; orders: number }> = {};
 
-    for (const row of rows) {
-      const qty = Number(row["QTY"]) || 0;
-      const price = Number(row["Price"]) || 0;
-      const invoiceVal = Number(row["Invoice Value"]) || qty * price;
-      const factory = String(row["Factory Name"] || "Unassigned").trim();
-      const orderType = String(row["SKU- Order Type"] || "Unspecified").trim();
+    const normalizedRows = rows.map((r) => {
+      const qty = Number(r["QTY"]) || 0;
+      const price = Number(r["Price"]) || 0;
+      const invoiceVal =
+        Number(r["Invoice Value"]) || (qty > 0 && price > 0 ? qty * price : 0);
+      const factory = String(r["Factory Name"] || "Unassigned").trim();
+      const orderType = String(r["SKU- Order Type"] || "Unspecified").trim();
+      const status = String(r["Miraggio Status"] || "Pending").trim();
+      const fy = String(r["FY"] || "").trim();
 
       totalQty += qty;
       totalInvoiceValue += invoiceVal;
@@ -31,37 +34,42 @@ export async function GET() {
       byOrderType[orderType].qty += qty;
       byOrderType[orderType].value += invoiceVal;
       byOrderType[orderType].orders += 1;
-    }
 
-    const recentRows = rows
-      .slice(-20)
-      .reverse()
-      .map((r) => ({
-        FY: r["FY"],
-        Factory: r["Factory Name"],
-        PONo: r["PO No"],
-        PINo: r["PI No"],
-        SKU: r["SKU"],
-        OrderType: r["SKU- Order Type"],
-        QTY: r["QTY"],
-        Price: r["Price"],
-        InvoiceValue:
-          Number(r["Invoice Value"]) || (Number(r["QTY"]) || 0) * (Number(r["Price"]) || 0),
+      return {
+        FY: fy,
+        Factory: factory,
+        PONo: String(r["PO No"] ?? ""),
+        PINo: String(r["PI No"] ?? ""),
+        OrderRef: String(r["Order Reference (as per PI)"] ?? ""),
+        SKU: String(r["SKU"] ?? ""),
+        OrderType: orderType,
+        QTY: qty,
+        Price: price,
+        InvoiceValue: invoiceVal,
         OrderDate: excelSerialToDateString(r["Order Given Date"]),
-        Status: r["Miraggio Status"] || "-",
-        GRN: r["GRN STATUS"] || "-",
-      }));
+        CommittedQC: excelSerialToDateString(r["Committed QC Date AS PER PI"]),
+        Warehouse: String(r["Warehouse Location"] ?? ""),
+        Mode: String(r["Mode of Transport"] ?? ""),
+        Forwarder: String(r["Forwarder"] ?? ""),
+        Status: status,
+        GRN: String(r["GRN STATUS"] || "-"),
+        WHFacility: String(r["WH Facility"] || "-"),
+      };
+    });
+
+    // Show newest rows first by default
+    const allOrdersNewestFirst = [...normalizedRows].reverse();
 
     return NextResponse.json({
       kpis: {
-        totalRows: rows.length,
+        totalRows: normalizedRows.length,
         totalQty,
         totalInvoiceValue,
       },
       byFactory,
       byOrderType,
       headers,
-      recentRows,
+      orders: allOrdersNewestFirst,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unknown error";
