@@ -2,11 +2,11 @@ const {
   AZURE_TENANT_ID,
   AZURE_CLIENT_ID,
   AZURE_CLIENT_SECRET,
-  MS_SHARE_URL = "https://miraggiolife1-my.sharepoint.com/:x:/g/personal/urooj_alam_miraggiolife_com/IQBjY7Cf8hzEQKKGY9bEsK7MAdENwr_zfCo3V5gEZYVuQts?e=L0ldjH",
+  ONEDRIVE_USER_EMAIL = "urooj.alam@miraggiolife.com",
+  EXCEL_FILE_NAME = "China Order Master Sheet Final (New).xlsx",
   EXCEL_SHEET_NAME = "Main Sheet",
 } = process.env;
 
-// Formula columns in Main Sheet that Excel calculates automatically
 export const EXCEL_FORMULA_COLUMNS = new Set([
   "Invoice Value",
   "H2S",
@@ -56,37 +56,39 @@ export async function getGraphToken(): Promise<string> {
   return data.access_token;
 }
 
-function encodeShareUrlToShareId(shareUrl: string): string {
-  const base64 = Buffer.from(shareUrl, "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-  return `u!${base64}`;
-}
-
 async function resolveWorkbookIds(token: string): Promise<{ driveId: string; itemId: string }> {
   if (cachedDriveItem) return cachedDriveItem;
 
-  const shareId = encodeShareUrlToShareId(MS_SHARE_URL);
-  const res = await fetch(`https://graph.microsoft.com/v1.0/shares/${shareId}/driveItem`, {
+  // Search directly in Urooj's OneDrive so it works regardless of which subfolder the file is in
+  const query = encodeURIComponent(EXCEL_FILE_NAME);
+  const searchUrl = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(
+    ONEDRIVE_USER_EMAIL
+  )}/drive/root/search(q='${query}')?$select=id,name,parentReference`;
+
+  const res = await fetch(searchUrl, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
 
   if (!res.ok) {
-    throw new Error(`SharePoint link resolution failed (${res.status}): ${await res.text()}`);
+    throw new Error(`OneDrive lookup failed (${res.status}): ${await res.text()}`);
   }
 
-  const item = await res.json();
-  const driveId = item?.parentReference?.driveId;
-  const itemId = item?.id;
+  const data = await res.json();
+  const items: Array<{ id: string; name: string; parentReference?: { driveId?: string } }> =
+    data.value || [];
 
-  if (!driveId || !itemId) {
-    throw new Error("Could not resolve driveId or itemId from SharePoint driveItem.");
+  const exactMatch =
+    items.find((f) => f.name.toLowerCase() === EXCEL_FILE_NAME.toLowerCase()) || items[0];
+
+  if (!exactMatch?.id || !exactMatch?.parentReference?.driveId) {
+    throw new Error(`Could not find "${EXCEL_FILE_NAME}" in ${ONEDRIVE_USER_EMAIL}'s OneDrive.`);
   }
 
-  cachedDriveItem = { driveId, itemId };
+  cachedDriveItem = {
+    driveId: exactMatch.parentReference.driveId,
+    itemId: exactMatch.id,
+  };
   return cachedDriveItem;
 }
 
@@ -134,8 +136,7 @@ export async function getTableRows(): Promise<{
   const json = await res.json();
   const allValues: unknown[][] = json.values || [];
 
-  // Row 3 in Excel is index 2
-  const headerRowIndex = 2;
+  const headerRowIndex = 2; // Row 3 in Excel
   const rawHeaders = allValues[headerRowIndex] || [];
   const headers: string[] = rawHeaders.map((h, idx) =>
     h !== null && h !== undefined && String(h).trim() !== ""
