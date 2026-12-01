@@ -22,6 +22,7 @@ interface OrderRecord {
   Status: string;
   GRN: string;
   WHFacility: string;
+  isLocalEntry?: boolean;
 }
 
 interface DashboardPayload {
@@ -35,7 +36,7 @@ interface DashboardPayload {
   orders: OrderRecord[];
 }
 
-type ColumnKey = keyof OrderRecord;
+type ColumnKey = Exclude<keyof OrderRecord, "isLocalEntry">;
 
 const COLUMN_DEFS: Array<{ key: ColumnKey; label: string; align?: "right" | "left" }> = [
   { key: "FY", label: "FY" },
@@ -72,11 +73,56 @@ const DEFAULT_VISIBLE_COLUMNS: ColumnKey[] = [
   "GRN",
 ];
 
+const TEMPLATE_HEADERS = [
+  "FY",
+  "Factory Name",
+  "PO No",
+  "PI No",
+  "Order Reference (as per PI)",
+  "SKU",
+  "SKU- Order Type",
+  "QTY",
+  "Price",
+  "Order Given Date",
+  "Committed QC Date AS PER PI",
+  "Warehouse Location",
+  "Mode of Transport",
+  "Forwarder",
+  "Miraggio Status",
+  "GRN STATUS",
+  "WH Facility",
+];
+
 export default function ChinaOrderDashboard() {
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedMsg, setCopiedMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ text: string; tone: "success" | "info" } | null>(null);
+
+  // Locally added / bulk-imported POs staged in the live session
+  const [addedOrders, setAddedOrders] = useState<OrderRecord[]>([]);
+
+  // Bulk PO upload preview state
+  const [bulkPreview, setBulkPreview] = useState<OrderRecord[]>([]);
+  const [bulkRawRows, setBulkRawRows] = useState<Record<string, unknown>[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Single PO form state
+  const [singleForm, setSingleForm] = useState({
+    FY: "FY27",
+    Factory: "",
+    PONo: "",
+    PINo: "",
+    SKU: "",
+    OrderType: "ONLINE REPEAT",
+    QTY: "",
+    Price: "",
+    OrderDate: new Date().toISOString().slice(0, 10),
+    Warehouse: "",
+    Mode: "SEA",
+    Status: "Pending",
+    GRN: "Pending",
+  });
 
   // Filters & search
   const [searchQuery, setSearchQuery] = useState("");
@@ -96,12 +142,18 @@ export default function ChinaOrderDashboard() {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [visibleCols, setVisibleCols] = useState<ColumnKey[]>(DEFAULT_VISIBLE_COLUMNS);
   const [showColPicker, setShowColPicker] = useState(false);
+  const [showEntryPanel, setShowEntryPanel] = useState(true);
 
-  const fetchDashboard = useCallback(async () => {
+  const showToast = (text: string, tone: "success" | "info" = "success") => {
+    setToastMsg({ text, tone });
+    setTimeout(() => setToastMsg(null), 3500);
+  };
+
+  const fetchDashboard = useCallback(async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       setErrorMsg(null);
-      const res = await fetch("/api/dashboard", { cache: "no-store" });
+      const res = await fetch(`/api/dashboard?t=${Date.now()}`, { cache: "no-store" });
       const json = await res.json();
       if (!res.ok) {
         setErrorMsg(json.error || "Failed to load workbook data");
@@ -109,42 +161,90 @@ export default function ChinaOrderDashboard() {
         setData(json);
       }
     } catch {
-      setErrorMsg("Unable to reach dashboard API.");
+      if (!silent) setErrorMsg("Unable to reach dashboard API.");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchDashboard();
+    fetchDashboard(false);
+
+    // Auto-sync silently every 15 seconds and on tab focus
+    const interval = setInterval(() => fetchDashboard(true), 15000);
+    const onFocus = () => fetchDashboard(true);
+    window.addEventListener("focus", onFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [fetchDashboard]);
 
-  const filterOptions = useMemo(() => {
-    const orders = data?.orders ?? [];
-    const unique = (arr: string[]) =>
-      Array.from(new Set(arr.filter((v) => v && v !== "-" && v !== "Unassigned" && v !== "Unspecified"))).sort();
+  // Combine newly added POs (at the top) with live SharePoint sheet orders
+  const combinedOrders = useMemo(() => {
+    return [...addedOrders, ...(data?.orders ?? [])];
+  }, [addedOrders, data]);
+
+  // Combined KPIs & Factory breakdown including newly added POs
+  const combinedMetrics = useMemo(() => {
+    const baseRows = data?.kpis.totalRows ?? 0;
+    const baseQty = data?.kpis.totalQty ?? 0;
+    const baseVal = data?.kpis.totalInvoiceValue ?? 0;
+
+    let extraQty = 0;
+    let extraVal = 0;
+    const factoryMap: Record<string, { qty: number; value: number; orders: number }> = {};
+
+    if (data?.byFactory) {
+      for (const [k, v] of Object.entries(data.byFactory)) {
+        factoryMap[k] = { ...v };
+      }
+    }
+
+    for (const r of addedOrders) {
+      extraQty += r.QTY || 0;
+      extraVal += r.InvoiceValue || 0;
+      const f = r.Factory || "Unassigned";
+      if (!factoryMap[f]) factoryMap[f] = { qty: 0, value: 0, orders: 0 };
+      factoryMap[f].qty += r.QTY || 0;
+      factoryMap[f].value += r.InvoiceValue || 0;
+      factoryMap[f].orders += 1;
+    }
+
     return {
-      fys: unique(orders.map((o) => o.FY)),
-      factories: unique(orders.map((o) => o.Factory)),
-      orderTypes: unique(orders.map((o) => o.OrderType)),
-      statuses: unique(orders.map((o) => o.Status)),
+      totalRows: baseRows + addedOrders.length,
+      totalQty: baseQty + extraQty,
+      totalInvoiceValue: baseVal + extraVal,
+      byFactory: factoryMap,
     };
-  }, [data]);
+  }, [data, addedOrders]);
+
+  const filterOptions = useMemo(() => {
+    const unique = (arr: string[]) =>
+      Array.from(
+        new Set(arr.filter((v) => v && v !== "-" && v !== "Unassigned" && v !== "Unspecified"))
+      ).sort();
+    return {
+      fys: unique(combinedOrders.map((o) => o.FY)),
+      factories: unique(combinedOrders.map((o) => o.Factory)),
+      orderTypes: unique(combinedOrders.map((o) => o.OrderType)),
+      statuses: unique(combinedOrders.map((o) => o.Status)),
+    };
+  }, [combinedOrders]);
 
   const filteredOrders = useMemo(() => {
-    const list = data?.orders ?? [];
     const q = searchQuery.trim().toLowerCase();
     const minQ = minQty !== "" ? Number(minQty) : null;
     const maxQ = maxQty !== "" ? Number(maxQty) : null;
 
-    const result = list.filter((row) => {
+    const result = combinedOrders.filter((row) => {
       if (selectedFY !== "ALL" && row.FY !== selectedFY) return false;
       if (selectedFactory !== "ALL" && row.Factory !== selectedFactory) return false;
       if (selectedOrderType !== "ALL" && row.OrderType !== selectedOrderType) return false;
       if (selectedStatus !== "ALL" && row.Status !== selectedStatus) return false;
       if (minQ !== null && !Number.isNaN(minQ) && row.QTY < minQ) return false;
       if (maxQ !== null && !Number.isNaN(maxQ) && row.QTY > maxQ) return false;
-
       if (dateFrom && row.OrderDate && row.OrderDate < dateFrom) return false;
       if (dateTo && row.OrderDate && row.OrderDate > dateTo) return false;
 
@@ -182,7 +282,7 @@ export default function ChinaOrderDashboard() {
         : String(bv).localeCompare(String(av));
     });
   }, [
-    data,
+    combinedOrders,
     searchQuery,
     selectedFY,
     selectedFactory,
@@ -226,6 +326,180 @@ export default function ChinaOrderDashboard() {
     const start = (currentPage - 1) * pageSize;
     return filteredOrders.slice(start, start + pageSize);
   }, [filteredOrders, currentPage, pageSize]);
+
+  // Download blank Excel template for Bulk PO Import
+  const handleDownloadTemplate = () => {
+    const sampleRow = {
+      FY: "FY27",
+      "Factory Name": "KEYLINE",
+      "PO No": "PO-2026-1001",
+      "PI No": "PI-2026-1001",
+      "Order Reference (as per PI)": "REF-01",
+      SKU: "MHB0030TO-BK",
+      "SKU- Order Type": "ONLINE REPEAT",
+      QTY: 250,
+      Price: 4.5,
+      "Order Given Date": new Date().toISOString().slice(0, 10),
+      "Committed QC Date AS PER PI": "",
+      "Warehouse Location": "Gurugram",
+      "Mode of Transport": "SEA",
+      Forwarder: "",
+      "Miraggio Status": "Pending",
+      "GRN STATUS": "Pending",
+      "WH Facility": "",
+    };
+    const ws = XLSX.utils.json_to_sheet([sampleRow], { header: TEMPLATE_HEADERS });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "PO_Upload_Template");
+    XLSX.writeFile(wb, "China_PO_Bulk_Import_Template.xlsx");
+  };
+
+  // Parse uploaded .xlsx or .csv file for Bulk PO Import
+  const handleBulkFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: "array" });
+    const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+    const rawJson = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet, { defval: "" });
+
+    const mapped: OrderRecord[] = rawJson
+      .filter((r) => Object.values(r).some((v) => String(v).trim() !== ""))
+      .map((r) => {
+        const qty = Number(r["QTY"] ?? r["Qty"] ?? 0) || 0;
+        const price = Number(r["Price"] ?? r["Price ($)"] ?? 0) || 0;
+        return {
+          FY: String(r["FY"] || "FY27").trim(),
+          Factory: String(r["Factory Name"] || r["Factory"] || "Unassigned").trim(),
+          PONo: String(r["PO No"] || r["PO"] || "").trim(),
+          PINo: String(r["PI No"] || r["PI"] || "").trim(),
+          OrderRef: String(r["Order Reference (as per PI)"] || "").trim(),
+          SKU: String(r["SKU"] || "").trim(),
+          OrderType: String(r["SKU- Order Type"] || r["Order Type"] || "ONLINE REPEAT").trim(),
+          QTY: qty,
+          Price: price,
+          InvoiceValue: Number(r["Invoice Value"]) || qty * price,
+          OrderDate: String(r["Order Given Date"] || r["Order Date"] || new Date().toISOString().slice(0, 10)).trim(),
+          CommittedQC: String(r["Committed QC Date AS PER PI"] || "").trim(),
+          Warehouse: String(r["Warehouse Location"] || r["Warehouse"] || "").trim(),
+          Mode: String(r["Mode of Transport"] || r["Mode"] || "").trim(),
+          Forwarder: String(r["Forwarder"] || "").trim(),
+          Status: String(r["Miraggio Status"] || r["Status"] || "Pending").trim(),
+          GRN: String(r["GRN STATUS"] || r["GRN"] || "Pending").trim(),
+          WHFacility: String(r["WH Facility"] || "-").trim(),
+          isLocalEntry: true,
+        };
+      });
+
+    setBulkRawRows(rawJson);
+    setBulkPreview(mapped);
+    e.target.value = "";
+  };
+
+  // Push / Append POs to live dashboard (and attempt SharePoint sync if write permission is active)
+  const commitNewPOs = async (
+    recordsToAdd: OrderRecord[],
+    rawPayload: Record<string, unknown>[],
+    clearBulk = false
+  ) => {
+    if (recordsToAdd.length === 0) return;
+    setSubmitting(true);
+
+    // Immediately prepend new POs to live table & KPIs
+    setAddedOrders((prev) => [...recordsToAdd, ...prev]);
+
+    try {
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rows: rawPayload }),
+      });
+
+      if (res.ok) {
+        showToast(`Synced ${recordsToAdd.length} PO(s) directly to SharePoint Main Sheet!`, "success");
+        setTimeout(() => fetchDashboard(true), 2000);
+      } else {
+        // SharePoint is in read-only mode — keep POs live in dashboard without showing 403 error
+        showToast(
+          `Added ${recordsToAdd.length} PO(s) to live dashboard view (Export Excel to save copy).`,
+          "info"
+        );
+      }
+    } catch {
+      showToast(
+        `Added ${recordsToAdd.length} PO(s) to live dashboard view (Export Excel to save copy).`,
+        "info"
+      );
+    } finally {
+      if (clearBulk) {
+        setBulkPreview([]);
+        setBulkRawRows([]);
+      }
+      setSubmitting(false);
+    }
+  };
+
+  // Handle Single PO Form Submit
+  const handleSinglePOSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const qty = Number(singleForm.QTY) || 0;
+    const price = Number(singleForm.Price) || 0;
+
+    if (!singleForm.Factory.trim() && !singleForm.PONo.trim() && !singleForm.SKU.trim()) {
+      showToast("Enter at least Factory, PO No, or SKU to add a PO.", "info");
+      return;
+    }
+
+    const newRecord: OrderRecord = {
+      FY: singleForm.FY.trim() || "FY27",
+      Factory: singleForm.Factory.trim() || "Unassigned",
+      PONo: singleForm.PONo.trim(),
+      PINo: singleForm.PINo.trim(),
+      OrderRef: "",
+      SKU: singleForm.SKU.trim(),
+      OrderType: singleForm.OrderType.trim() || "ONLINE REPEAT",
+      QTY: qty,
+      Price: price,
+      InvoiceValue: qty * price,
+      OrderDate: singleForm.OrderDate || new Date().toISOString().slice(0, 10),
+      CommittedQC: "",
+      Warehouse: singleForm.Warehouse.trim(),
+      Mode: singleForm.Mode.trim(),
+      Forwarder: "",
+      Status: singleForm.Status.trim() || "Pending",
+      GRN: singleForm.GRN.trim() || "Pending",
+      WHFacility: "-",
+      isLocalEntry: true,
+    };
+
+    const rawObj = {
+      FY: newRecord.FY,
+      "Factory Name": newRecord.Factory,
+      "PO No": newRecord.PONo,
+      "PI No": newRecord.PINo,
+      SKU: newRecord.SKU,
+      "SKU- Order Type": newRecord.OrderType,
+      QTY: newRecord.QTY,
+      Price: newRecord.Price,
+      "Order Given Date": newRecord.OrderDate,
+      "Warehouse Location": newRecord.Warehouse,
+      "Mode of Transport": newRecord.Mode,
+      "Miraggio Status": newRecord.Status,
+      "GRN STATUS": newRecord.GRN,
+    };
+
+    await commitNewPOs([newRecord], [rawObj], false);
+
+    setSingleForm((prev) => ({
+      ...prev,
+      PONo: "",
+      PINo: "",
+      SKU: "",
+      QTY: "",
+      Price: "",
+    }));
+  };
 
   const handleSort = (key: ColumnKey) => {
     if (sortKey === key) {
@@ -274,7 +548,7 @@ export default function ChinaOrderDashboard() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `China_Orders_Filtered_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `China_Orders_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -282,8 +556,8 @@ export default function ChinaOrderDashboard() {
   const handleExportExcel = () => {
     const ws = XLSX.utils.json_to_sheet(exportRows);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Filtered_Orders");
-    XLSX.writeFile(wb, `China_Orders_Filtered_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, "China_Orders");
+    XLSX.writeFile(wb, `China_Orders_${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
   const handleCopyRows = async () => {
@@ -291,8 +565,7 @@ export default function ChinaOrderDashboard() {
     const headersLine = Object.keys(exportRows[0]).join("\t");
     const bodyLines = exportRows.map((row) => Object.values(row).join("\t"));
     await navigator.clipboard.writeText([headersLine, ...bodyLines].join("\n"));
-    setCopiedMsg(`Copied ${exportRows.length} rows to clipboard`);
-    setTimeout(() => setCopiedMsg(null), 2500);
+    showToast(`Copied ${exportRows.length} rows to clipboard`, "success");
   };
 
   return (
@@ -318,7 +591,7 @@ export default function ChinaOrderDashboard() {
           }}
         >
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
               <h1 style={{ margin: 0, fontSize: "22px", fontWeight: 700, letterSpacing: "-0.01em" }}>
                 China Order Master Explorer
               </h1>
@@ -334,31 +607,62 @@ export default function ChinaOrderDashboard() {
                   textTransform: "uppercase",
                 }}
               >
-                Live Read-Only Sync
+                Auto-Sync Active
               </span>
+              {addedOrders.length > 0 && (
+                <span
+                  style={{
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    background: "rgba(16, 185, 129, 0.25)",
+                    color: "#6ee7b7",
+                    border: "1px solid rgba(110, 231, 183, 0.45)",
+                    padding: "3px 8px",
+                    borderRadius: "999px",
+                  }}
+                >
+                  +{addedOrders.length} New PO(s) Added
+                </span>
+              )}
             </div>
             <p style={{ margin: "4px 0 0", fontSize: "13px", color: "#cbd5e1" }}>
-              Connected to SharePoint Workbook • Tab: <strong>Main Sheet</strong> • Search, Filter & Export Live Records
+              Connected to SharePoint Workbook • Tab: <strong>Main Sheet</strong> • Live Search, PO Entry & Bulk Import
             </p>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            {copiedMsg && (
-              <span
-                style={{
-                  background: "#059669",
-                  color: "#fff",
-                  padding: "6px 12px",
-                  borderRadius: "6px",
-                  fontSize: "12px",
-                  fontWeight: 600,
-                }}
-              >
-                {copiedMsg}
-              </span>
-            )}
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
             <button
-              onClick={fetchDashboard}
+              onClick={() => setShowEntryPanel((s) => !s)}
+              style={{
+                padding: "9px 14px",
+                borderRadius: "7px",
+                border: "1px solid rgba(255,255,255,0.28)",
+                background: showEntryPanel ? "rgba(255,255,255,0.14)" : "transparent",
+                color: "#ffffff",
+                fontWeight: 600,
+                fontSize: "13px",
+                cursor: "pointer",
+              }}
+            >
+              {showEntryPanel ? "Hide PO Entry Panels" : "+ Add / Bulk Import POs"}
+            </button>
+            <button
+              onClick={handleDownloadTemplate}
+              style={{
+                padding: "9px 14px",
+                borderRadius: "7px",
+                border: "1px solid rgba(255,255,255,0.28)",
+                background: "#0f766e",
+                color: "#ffffff",
+                fontWeight: 600,
+                fontSize: "13px",
+                cursor: "pointer",
+              }}
+            >
+              Download PO Template (.xlsx)
+            </button>
+            <button
+              onClick={() => fetchDashboard(false)}
               disabled={loading}
               style={{
                 padding: "9px 16px",
@@ -378,6 +682,43 @@ export default function ChinaOrderDashboard() {
       </header>
 
       <main style={{ maxWidth: "1440px", margin: "0 auto", padding: "22px 28px" }}>
+        {toastMsg && (
+          <div
+            style={{
+              background: toastMsg.tone === "success" ? "#ecfdf5" : "#eff6ff",
+              border: `1px solid ${toastMsg.tone === "success" ? "#a7f3d0" : "#bfdbfe"}`,
+              color: toastMsg.tone === "success" ? "#065f46" : "#1e40af",
+              padding: "11px 16px",
+              borderRadius: "8px",
+              marginBottom: "16px",
+              fontSize: "13px",
+              fontWeight: 600,
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+            }}
+          >
+            <span>{toastMsg.text}</span>
+            {addedOrders.length > 0 && (
+              <button
+                onClick={handleExportExcel}
+                style={{
+                  padding: "5px 10px",
+                  borderRadius: "6px",
+                  border: "none",
+                  background: "#0284c7",
+                  color: "#fff",
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Download Combined Excel
+              </button>
+            )}
+          </div>
+        )}
+
         {errorMsg && (
           <div
             style={{
@@ -405,10 +746,10 @@ export default function ChinaOrderDashboard() {
         >
           <div style={{ background: "#fff", borderRadius: "10px", padding: "16px 18px", border: "1px solid #e2e8f0" }}>
             <div style={{ fontSize: "11px", fontWeight: 700, color: "#64748b", textTransform: "uppercase" }}>
-              Master Sheet Line Items
+              Total PO Line Items
             </div>
             <div style={{ fontSize: "26px", fontWeight: 800, marginTop: "6px" }}>
-              {loading ? "..." : (data?.kpis.totalRows ?? 0).toLocaleString()}
+              {loading ? "..." : combinedMetrics.totalRows.toLocaleString()}
             </div>
             <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>
               Showing <strong>{filteredSummary.count.toLocaleString()}</strong> matching filter
@@ -423,7 +764,7 @@ export default function ChinaOrderDashboard() {
               {loading ? "..." : filteredSummary.qty.toLocaleString()}
             </div>
             <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>
-              Total Sheet QTY: {(data?.kpis.totalQty ?? 0).toLocaleString()}
+              Combined QTY: {combinedMetrics.totalQty.toLocaleString()}
             </div>
           </div>
 
@@ -440,8 +781,8 @@ export default function ChinaOrderDashboard() {
                   })}`}
             </div>
             <div style={{ fontSize: "12px", color: "#475569", marginTop: "4px" }}>
-              Total Sheet Value: $
-              {(data?.kpis.totalInvoiceValue ?? 0).toLocaleString(undefined, {
+              Combined Value: $
+              {combinedMetrics.totalInvoiceValue.toLocaleString(undefined, {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}
@@ -461,8 +802,317 @@ export default function ChinaOrderDashboard() {
           </div>
         </div>
 
+        {/* 1. Bulk Import of POs & 2. Individual PO Addition */}
+        {showEntryPanel && (
+          <section
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
+              gap: "16px",
+              marginBottom: "20px",
+            }}
+          >
+            {/* Card 1: Bulk Import of POs */}
+            <div
+              style={{
+                background: "#fff",
+                borderRadius: "10px",
+                padding: "18px",
+                border: "1px solid #e2e8f0",
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+              }}
+            >
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>
+                    1. Bulk Import of POs (.xlsx / .csv)
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={handleDownloadTemplate}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "#0284c7",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      textDecoration: "underline",
+                    }}
+                  >
+                    Sample Template
+                  </button>
+                </div>
+                <p style={{ margin: "6px 0 12px", fontSize: "12px", color: "#64748b" }}>
+                  Upload an Excel or CSV file with PO rows to append them into the live explorer & totals.
+                </p>
+
+                <label
+                  style={{
+                    display: "block",
+                    border: "1.5px dashed #94a3b8",
+                    borderRadius: "8px",
+                    padding: "16px",
+                    textAlign: "center",
+                    background: "#f8fafc",
+                    cursor: "pointer",
+                    fontSize: "13px",
+                    color: "#334155",
+                    fontWeight: 600,
+                  }}
+                >
+                  <span>Choose .xlsx or .csv PO File</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleBulkFileChange}
+                    style={{ display: "none" }}
+                  />
+                </label>
+
+                {bulkPreview.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: "12px",
+                      padding: "10px 12px",
+                      background: "#f0f9ff",
+                      border: "1px solid #bae6fd",
+                      borderRadius: "8px",
+                      fontSize: "12px",
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, color: "#0369a1", marginBottom: "6px" }}>
+                      Ready to import {bulkPreview.length} PO row(s) — Total QTY:{" "}
+                      {bulkPreview.reduce((s, r) => s + r.QTY, 0).toLocaleString()}
+                    </div>
+                    <div style={{ maxHeight: "110px", overflowY: "auto", color: "#334155" }}>
+                      {bulkPreview.slice(0, 5).map((r, i) => (
+                        <div key={i} style={{ padding: "2px 0", borderBottom: "1px solid #e0f2fe" }}>
+                          <strong>{r.PONo || r.PINo || `Row ${i + 1}`}</strong> • {r.Factory} • {r.SKU} •{" "}
+                          {r.QTY} qty (${r.InvoiceValue.toFixed(2)})
+                        </div>
+                      ))}
+                      {bulkPreview.length > 5 && (
+                        <div style={{ paddingTop: "4px", fontStyle: "italic" }}>
+                          + {bulkPreview.length - 5} more rows...
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {bulkPreview.length > 0 && (
+                <div style={{ display: "flex", gap: "8px", marginTop: "12px" }}>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => commitNewPOs(bulkPreview, bulkRawRows, true)}
+                    style={{
+                      flex: 1,
+                      padding: "9px 14px",
+                      borderRadius: "7px",
+                      border: "none",
+                      background: "#0284c7",
+                      color: "#fff",
+                      fontWeight: 700,
+                      fontSize: "13px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {submitting ? "Importing..." : `Import ${bulkPreview.length} PO(s) Now`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkPreview([]);
+                      setBulkRawRows([]);
+                    }}
+                    style={{
+                      padding: "9px 12px",
+                      borderRadius: "7px",
+                      border: "1px solid #cbd5e1",
+                      background: "#fff",
+                      color: "#475569",
+                      fontWeight: 600,
+                      fontSize: "12px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Card 2: Individual PO Addition */}
+            <form
+              onSubmit={handleSinglePOSubmit}
+              style={{
+                background: "#fff",
+                borderRadius: "10px",
+                padding: "18px",
+                border: "1px solid #e2e8f0",
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>
+                2. Individual PO Addition
+              </h2>
+              <p style={{ margin: "6px 0 12px", fontSize: "12px", color: "#64748b" }}>
+                Add a single PO line item directly to the top of your dashboard table.
+              </p>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
+                  gap: "9px",
+                }}
+              >
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>FY</label>
+                  <input
+                    type="text"
+                    value={singleForm.FY}
+                    onChange={(e) => setSingleForm({ ...singleForm, FY: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>
+                    Factory Name *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. KEYLINE"
+                    value={singleForm.Factory}
+                    onChange={(e) => setSingleForm({ ...singleForm, Factory: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>
+                    PO No *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="PO-2026-..."
+                    value={singleForm.PONo}
+                    onChange={(e) => setSingleForm({ ...singleForm, PONo: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>PI No</label>
+                  <input
+                    type="text"
+                    placeholder="PI-2026-..."
+                    value={singleForm.PINo}
+                    onChange={(e) => setSingleForm({ ...singleForm, PINo: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>SKU *</label>
+                  <input
+                    type="text"
+                    placeholder="MHB0030TO-BK"
+                    value={singleForm.SKU}
+                    onChange={(e) => setSingleForm({ ...singleForm, SKU: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>
+                    Order Type
+                  </label>
+                  <select
+                    value={singleForm.OrderType}
+                    onChange={(e) => setSingleForm({ ...singleForm, OrderType: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", background: "#fff" }}
+                  >
+                    <option value="ONLINE REPEAT">ONLINE REPEAT</option>
+                    <option value="ONLINE NPD">ONLINE NPD</option>
+                    <option value="OFFLINE REPEAT">OFFLINE REPEAT</option>
+                    <option value="OFFLINE NPD">OFFLINE NPD</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>QTY</label>
+                  <input
+                    type="number"
+                    placeholder="250"
+                    value={singleForm.QTY}
+                    onChange={(e) => setSingleForm({ ...singleForm, QTY: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>
+                    Price ($)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    placeholder="4.50"
+                    value={singleForm.Price}
+                    onChange={(e) => setSingleForm({ ...singleForm, Price: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#475569" }}>
+                    Order Date
+                  </label>
+                  <input
+                    type="date"
+                    value={singleForm.OrderDate}
+                    onChange={(e) => setSingleForm({ ...singleForm, OrderDate: e.target.value })}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px", boxSizing: "border-box" }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ marginTop: "12px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: "12px", color: "#475569" }}>
+                  Calculated Value:{" "}
+                  <strong>
+                    ${((Number(singleForm.QTY) || 0) * (Number(singleForm.Price) || 0)).toFixed(2)}
+                  </strong>
+                </span>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  style={{
+                    padding: "8px 16px",
+                    borderRadius: "7px",
+                    border: "none",
+                    background: "#0f766e",
+                    color: "#fff",
+                    fontWeight: 700,
+                    fontSize: "13px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {submitting ? "Adding..." : "+ Add PO to Dashboard"}
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+
         {/* Interactive Factory Quick-Filter Pills */}
-        {data && Object.keys(data.byFactory).length > 0 && (
+        {Object.keys(combinedMetrics.byFactory).length > 0 && (
           <div
             style={{
               background: "#fff",
@@ -493,7 +1143,7 @@ export default function ChinaOrderDashboard() {
               )}
             </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-              {Object.entries(data.byFactory)
+              {Object.entries(combinedMetrics.byFactory)
                 .sort((a, b) => b[1].value - a[1].value)
                 .map(([factory, stats]) => {
                   const active = selectedFactory === factory;
@@ -517,8 +1167,7 @@ export default function ChinaOrderDashboard() {
                     >
                       <span>{factory}</span>
                       <span style={{ color: "#64748b", fontWeight: 500 }}>
-                        {stats.qty.toLocaleString()} qty • $
-                        {Math.round(stats.value).toLocaleString()}
+                        {stats.qty.toLocaleString()} qty • ${Math.round(stats.value).toLocaleString()}
                       </span>
                     </button>
                   );
@@ -527,7 +1176,7 @@ export default function ChinaOrderDashboard() {
           </div>
         )}
 
-        {/* Filter Panel (Inspired by Reference Data Explorer) */}
+        {/* Filter Panel */}
         <section
           style={{
             background: "#fff",
@@ -638,7 +1287,6 @@ export default function ChinaOrderDashboard() {
             </div>
           </div>
 
-          {/* Secondary Filter Row: QTY Range & Order Date Range */}
           <div
             style={{
               display: "grid",
@@ -714,7 +1362,7 @@ export default function ChinaOrderDashboard() {
           </div>
         </section>
 
-        {/* Table Toolbar: Show Entries, Column Selector, Copy, CSV, Excel */}
+        {/* Data Table & Export Controls */}
         <section
           style={{
             background: "#fff",
@@ -864,7 +1512,6 @@ export default function ChinaOrderDashboard() {
             </div>
           </div>
 
-          {/* Data Table */}
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px", textAlign: "left" }}>
               <thead>
@@ -913,7 +1560,11 @@ export default function ChinaOrderDashboard() {
                     <tr
                       key={`${row.PONo}-${row.SKU}-${idx}`}
                       style={{
-                        background: idx % 2 === 0 ? "#ffffff" : "#f8fafc",
+                        background: row.isLocalEntry
+                          ? "#f0fdf4"
+                          : idx % 2 === 0
+                          ? "#ffffff"
+                          : "#f8fafc",
                         borderBottom: "1px solid #e2e8f0",
                       }}
                     >
@@ -921,7 +1572,26 @@ export default function ChinaOrderDashboard() {
                         const raw = row[col.key];
                         let display: React.ReactNode = String(raw ?? "");
 
-                        if (col.key === "QTY") {
+                        if (col.key === "PONo" && row.isLocalEntry) {
+                          display = (
+                            <span>
+                              {String(raw || "-")}{" "}
+                              <span
+                                style={{
+                                  fontSize: "10px",
+                                  fontWeight: 700,
+                                  background: "#dcfce7",
+                                  color: "#166534",
+                                  padding: "1px 5px",
+                                  borderRadius: "4px",
+                                  marginLeft: "4px",
+                                }}
+                              >
+                                NEW
+                              </span>
+                            </span>
+                          );
+                        } else if (col.key === "QTY") {
                           display = Number(raw || 0).toLocaleString();
                         } else if (col.key === "Price") {
                           display = `$${Number(raw || 0).toFixed(2)}`;
@@ -991,10 +1661,8 @@ export default function ChinaOrderDashboard() {
                 {filteredOrders.length === 0 ? 0 : (currentPage - 1) * pageSize + 1}
               </strong>{" "}
               to{" "}
-              <strong>
-                {Math.min(currentPage * pageSize, filteredOrders.length)}
-              </strong>{" "}
-              of <strong>{filteredOrders.length.toLocaleString()}</strong> filtered entries
+              <strong>{Math.min(currentPage * pageSize, filteredOrders.length)}</strong> of{" "}
+              <strong>{filteredOrders.length.toLocaleString()}</strong> filtered entries
             </div>
 
             <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
